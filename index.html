@@ -18,6 +18,9 @@ button.on{background:var(--acc);color:#111;font-weight:700}
 .pinyin{font-size:28px;color:#fde68a;direction:ltr}
 .mean{font-size:18px;color:var(--mut);margin-top:4px}
 .note{font-size:14px;color:var(--mut);margin-top:10px;line-height:1.5}
+.hint{font-size:15px;color:#cbd5e1;margin-top:10px;line-height:1.7;background:#0b1220;border-radius:12px;padding:8px 12px;display:none}
+.hint b{color:var(--acc);font-size:17px}
+.hint .en{direction:ltr;unicode-bidi:embed;font-style:italic}
 .row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:18px}
 .big{font-size:18px;padding:16px 22px;border-radius:16px}
 .mic{background:var(--acc);color:#111;font-weight:800}
@@ -39,9 +42,11 @@ canvas{width:100%;height:130px;background:#0b1220;border-radius:14px;margin-top:
 <div class="pinyin" id="pinyin"></div>
 <div class="mean" id="mean"></div>
 <div class="note" id="note"></div>
+<div class="hint" id="hint"></div>
 <div class="row">
-<button class="big" onclick="speak(0.55)">🐢 לאט</button>
-<button class="big" onclick="speak(0.9)">🔊 רגיל</button>
+<button class="big" onclick="speak(0.3)">🐌 לאט פי 3</button>
+<button class="big" onclick="speak(0.45)">🐢 לאט פי 2</button>
+<button class="big" onclick="speak(0.8)">🔊 רגיל</button>
 <button class="big mic" id="micBtn" onclick="listen()">🎤 חזור בקול</button>
 </div>
 <div class="row">
@@ -133,8 +138,49 @@ function cur(){return DATA[mode][order[idx%order.length]]}
 function show(){const[h,p,mean,t,note]=cur();
  tag.textContent=mode+" · "+(idx%order.length+1)+"/"+order.length;
  hanzi.textContent=h;pinyin.textContent=p;meanEl(mean);document.getElementById("note").textContent=note;
+ const hintEl=document.getElementById("hint"),hint=anchorHint(p);
+ hintEl.innerHTML=hint;hintEl.style.display=hint?"block":"none";
  fb.innerHTML="";document.getElementById("cv").style.display="none";stats();}
 function meanEl(m){document.getElementById("mean").textContent=m}
+// English anchor hints: approximate English sounds for non-transparent pinyin.
+// Returns "" for transparent items so simple words stay uncluttered.
+function anchorHint(p){
+ const plain=p.toLowerCase()
+  .replace(/[āáǎà]/g,"a").replace(/[ēéěè]/g,"e").replace(/[īíǐì]/g,"i")
+  .replace(/[ōóǒò]/g,"o").replace(/[ūúǔù]/g,"u").replace(/[ǖǘǚǜ]/g,"ü")
+  .replace(/[^a-zü ]/g," ");
+ const syl=plain.split(/\s+/).filter(Boolean);
+ const has=re=>syl.some(s=>re.test(s));
+ const H=[];
+ const add=(cond,html)=>{if(cond&&H.length<2)H.push(html)};
+ // initials that pinyin spelling hides
+ add(has(/^zh/),'zh ≈ ה־<span class="en"><b>j</b>ump</span>, אבל הלשון מקופלת אחורה');
+ add(has(/^ch/),'ch ≈ ה־<span class="en"><b>ch</b>urch</span>, לשון מקופלת אחורה ומשב אוויר חזק');
+ add(has(/^sh/),'sh ≈ ה־<span class="en"><b>sh</b>oe</span>, אבל הלשון מקופלת אחורה');
+ add(has(/^r[a-z]/),'r ≈ ה־<span class="en">plea<b>s</b>ure</span> באמצע המילה, לשון מקופלת אחורה — לא ר׳ עברית');
+ add(has(/^j/),'j ≈ ה־<span class="en"><b>j</b>eep</span>, אבל הלשון קדימה והשפתיים מתוחות בחיוך');
+ add(has(/^q/),'q ≈ ה־<span class="en"><b>ch</b>eese</span>, לשון קדימה, שפתיים מתוחות ומשב אוויר חזק');
+ add(has(/^x/),'x ≈ ה־<span class="en"><b>sh</b>e</span>, אבל הלשון קדימה והשפתיים מתוחות');
+ add(has(/^(z|c|s)i$/),'ה־i אחרי z/c/s היא זמזום: כמו <span class="en">ca<b>ts</b></span> שנמשך, לא "אי"');
+ add(has(/^z(?!h)/)&&!has(/^(z|c|s)i$/),'z ≈ ה־<span class="en">ca<b>ts</b></span> בסוף, בלי משב אוויר');
+ add(has(/^c(?!h)/),'c ≈ ה־<span class="en">ca<b>ts</b></span> בסוף, עם משב אוויר חזק');
+ // ü, including hidden ü after j/q/x/y written as u
+ add(has(/ü/)||has(/^[jqxy]u/),'ü ≈ ה־<span class="en">s<b>ee</b></span>, אבל עם שפתיים מעוגלות כמו לשריקה');
+ // finals
+ add(has(/iang(?![aeiouü])/),'iang ≈ <span class="en"><b>yahng</b></span>');
+ add(has(/ian(?![aeiouü])/),'ian ≈ <span class="en"><b>yen</b></span>');
+ add(has(/iong(?![aeiouü])/),'iong ≈ <span class="en"><b>yohng</b></span>');
+ add(has(/ang(?![aeiouü])/),'ang ≈ ה־<span class="en">f<b>a</b>ther</span> + ng מהאף');
+ add(has(/eng(?![aeiouü])/),'eng ≈ ה־<span class="en">s<b>ung</b></span>');
+ add(has(/ong(?![aeiouü])/)&&!has(/iong(?![aeiouü])/),'ong ≈ ה־<span class="en">p<b>u</b>t</span> + ng מהאף');
+ add(has(/er$/),'er ≈ ה־<span class="en">f<b>ar</b></span> במבטא אמריקאי');
+ add(has(/^[a-z]*[^aeiouü]e$/)&&!has(/ie$|ei$/),'ה־e בסוף ≈ ה־<span class="en">c<b>u</b>p</span>, צליל "אה" קצר מהגרון — לא "אה" פתוחה');
+ add(has(/ui$/),'ui נקרא בקיצור: כמו <span class="en"><b>way</b></span>');
+ add(has(/iu$/),'iu נקרא בקיצור: כמו <span class="en"><b>yo</b></span> עם u קצר בסוף');
+ // neutral-tone syllables written without a tone mark
+ add(/(^|\s)(ma|me|ne|le|zi|men)[?.!]?(\s|$)/.test(p)&&!/[āáǎàēéěèīíǐìōóǒòūúǔù]/.test(p.split(/\s+/).pop()),
+     'ההברה האחרונה ניטרלית: קצרה וקלה, בלי טון');
+ return H.length?'עוגן הגייה (בקירוב): '+H.join(' · '):""}
 function next(){idx++;show()}
 function voice(){const vs=speechSynthesis.getVoices();
  return vs.find(v=>/zh[-_]CN/i.test(v.lang))||vs.find(v=>/^zh/i.test(v.lang))||null}
