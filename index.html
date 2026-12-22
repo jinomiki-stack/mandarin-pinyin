@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>מנדרינית לג'ינו — פיניאן ו־HSK</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--ink:#f8fafc;--mut:#94a3b8;--acc:#f59e0b;--ok:#22c55e;--bad:#f87171}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--ink)}
+.wrap{max-width:640px;margin:0 auto;padding:18px 14px 40px}
+h1{font-size:24px;margin:4px 0 2px}.sub{color:var(--mut);font-size:14px;margin-bottom:14px}
+.modes{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+button{border:0;border-radius:14px;padding:12px 16px;font-size:16px;cursor:pointer;background:#334155;color:var(--ink)}
+button.on{background:var(--acc);color:#111;font-weight:700}
+.card{background:var(--card);border-radius:20px;padding:22px 18px;text-align:center}
+.tag{color:var(--acc);font-size:13px;font-weight:700}
+.hanzi{font-size:64px;line-height:1.2;margin:10px 0 2px;direction:ltr}
+.pinyin{font-size:28px;color:#fde68a;direction:ltr}
+.mean{font-size:18px;color:var(--mut);margin-top:4px}
+.note{font-size:14px;color:var(--mut);margin-top:10px;line-height:1.5}
+.row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:18px}
+.big{font-size:18px;padding:16px 22px;border-radius:16px}
+.mic{background:var(--acc);color:#111;font-weight:800}
+#fb{min-height:56px;margin-top:16px;font-size:17px;line-height:1.6}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+canvas{width:100%;height:130px;background:#0b1220;border-radius:14px;margin-top:14px;display:none}
+.stats{margin-top:16px;color:var(--mut);font-size:14px;text-align:center;line-height:1.7}
+.weak{color:#fca5a5}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>מנדרינית — חידוד הגייה</h1>
+<div class="sub">פיניאן וטונים במרכז, מילים ומשפטים לפי HSK בהדרגה. בלי לוח זמנים — נכנסים כשיש זמן, ההתקדמות נשמרת על המכשיר.</div>
+<div class="modes" id="modes"></div>
+<div class="card">
+<div class="tag" id="tag"></div>
+<div class="hanzi" id="hanzi"></div>
+<div class="pinyin" id="pinyin"></div>
+<div class="mean" id="mean"></div>
+<div class="note" id="note"></div>
+<div class="row">
+<button class="big" onclick="speak(0.55)">🐢 לאט</button>
+<button class="big" onclick="speak(0.9)">🔊 רגיל</button>
+<button class="big mic" id="micBtn" onclick="listen()">🎤 חזור בקול</button>
+</div>
+<div class="row">
+<button onclick="toneGraph()">📈 גרף טון (הקלטה קצרה)</button>
+<button onclick="next()">הבא ←</button>
+</div>
+<canvas id="cv" width="560" height="130"></canvas>
+<div id="fb"></div>
+</div>
+<div class="stats" id="stats"></div>
+</div>
+<script>
+// tone: 1-4 for single-syllable items (for the pitch template), 0 = multi/neutral
+const DATA={
+"אבחון":[
+["妈","mā","אמא",1,"טון 1 שטוח וגבוה"],["麻","má","קנבוס / חסר תחושה",2,"טון 2 עולה"],
+["马","mǎ","סוס",3,"טון 3 יורד־עולה"],["骂","mà","לקלל",4,"טון 4 יורד חד"],
+["知","zhī","לדעת",1,"zh — לשון מקופלת אחורה"],["鸡","jī","תרנגולת",1,"j — לשון קדימה, חיוך"],
+["吃","chī","לאכול",1,"ch מול q"],["七","qī","שבע",1,"q מול ch"],
+["书","shū","ספר",1,"sh מול s"],["苏","sū","שם משפחה סו",1,"s מול sh"],
+["绿","lǜ","ירוק",4,"ü — שפתיים מעוגלות כמו u, לשון כמו i"],["路","lù","דרך",4,"u רגיל"],
+["请","qǐng","בבקשה",3,"-ng בסוף"],["亲","qīn","קרוב / נשיקה",1,"-n בסוף"],
+["四","sì","ארבע",4,"s מול sh"],["十","shí","עשר",2,"sh מול s"]],
+"זוגות מבלבלים":[
+["买","mǎi","לקנות",3,"mǎi מול mài — טון 3"],["卖","mài","למכור",4,"mài מול mǎi — טון 4"],
+["问","wèn","לשאול",4,"wèn מול wěn"],["吻","wěn","נשיקה",3,"wěn מול wèn"],
+["山","shān","הר",1,"shān מול sān"],["三","sān","שלוש",1,"sān מול shān"],
+["知道","zhīdào","לדעת",0,"zh מול ch"],["迟到","chídào","לאחר",0,"ch מול zh"],
+["去","qù","ללכת",4,"ü אחרי q נכתב u"],["住","zhù","לגור",4,"u אחרי zh"],
+["冷","lěng","קר",3,"-ng"],["人","rén","אדם",2,"r מנדריני — לא ר עברית"],
+["茶","chá","תה",2,"ch מול q"],["钱","qián","כסף",2,"q מול ch"],
+["资","zī","משאב",1,"z מול zh"],["知","zhī","לדעת",1,"zh מול z"]],
+"HSK 1 — מילים":[
+["你好","nǐ hǎo","שלום",0,"שני טון 3 ברצף: הראשון נשמע כמו טון 2"],
+["谢谢","xièxie","תודה",0,"x — לשון קדימה, כמו j/q"],
+["中国","Zhōngguó","סין",0,"zh + guó טון 2"],
+["朋友","péngyou","חבר",0,"-ng בסוף péng"],
+["老师","lǎoshī","מורה",0,"shī טון 1 שטוח"],
+["学生","xuésheng","תלמיד",0,"xué טון 2 עולה"],
+["水","shuǐ","מים",3,"shuǐ — טון 3 מלא"],
+["茶","chá","תה",2,"chá טון 2"],
+["吃","chī","לאכול",1,"chī שטוח"],
+["喝","hē","לשתות",1,"hē שטוח"],
+["看","kàn","לראות / לקרוא",4,"kàn יורד חד"],
+["听","tīng","לשמוע",1,"tīng שטוח, -ng"],
+["说","shuō","לדבר",1,"shuō — sh + uo"],
+["读","dú","לקרוא בקול",2,"dú עולה"],
+["写","xiě","לכתוב",3,"xiě יורד־עולה"],
+["家","jiā","בית / משפחה",1,"jiā שטוח"],
+["人","rén","אדם",2,"r מנדריני"],
+["大","dà","גדול",4,"dà יורד"],
+["小","xiǎo","קטן",3,"xiǎo יורד־עולה"],
+["好","hǎo","טוב",3,"hǎo יורד־עולה"],
+["今天","jīntiān","היום",0,"שני טון 1"],
+["明天","míngtiān","מחר",0,"míng עולה"],
+["现在","xiànzài","עכשיו",0,"שני טון 4"],
+["多少钱","duōshao qián","כמה זה עולה?",0,"qián עולה בסוף"],
+["我","wǒ","אני",3,"wǒ טון 3"],
+["爱","ài","לאהוב",4,"ài יורד"],
+["想","xiǎng","לרצות / לחשוב",3,"xiǎng, -ng"],
+["去","qù","ללכת",4,"qù — ü מוסתר"],
+["来","lái","לבוא",2,"lái עולה"],
+["工作","gōngzuò","עבודה",0,"zuò יורד"]],
+"HSK 1 — משפטים":[
+["你好吗？","Nǐ hǎo ma?","מה שלומך?",0,"ma ניטרלי, קל"],
+["我很好。","Wǒ hěn hǎo.","אני בסדר גמור.",0,"hěn לפני hǎo — שינוי טון"],
+["你叫什么名字？","Nǐ jiào shénme míngzi?","איך קוראים לך?",0,"shénme — sh קדמי"],
+["我是学生。","Wǒ shì xuésheng.","אני תלמיד.",0,"shì יורד חד"],
+["他是中国人。","Tā shì Zhōngguó rén.","הוא סיני.",0,"Zhōngguó rén — שלוש הברות ברורות"],
+["我想喝水。","Wǒ xiǎng hē shuǐ.","אני רוצה לשתות מים.",0,"xiǎng hē shuǐ"],
+["这个多少钱？","Zhège duōshao qián?","כמה זה עולה?",0,"zhège — zh"],
+["谢谢你。","Xièxie nǐ.","תודה לך.",0,"xièxie — x רך"],
+["再见。","Zàijiàn.","להתראות.",0,"שני טון 4, z מול zh"],
+["我爱你。","Wǒ ài nǐ.","אני אוהב אותך.",0,"ài יורד באמצע"]]
+};
+const MODES=Object.keys(DATA);
+let mode=MODES[0], idx=0, order=[];
+let prog=JSON.parse(localStorage.getItem("mandarinProg")||"{}");
+function shuffle(a){for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
+function setMode(m){mode=m;idx=0;
+ // weak items first: sort by error rate desc, keep some randomness
+ order=DATA[m].map((_,i)=>i).sort((a,b)=>{
+   const pa=prog[m+"|"+DATA[m][a][0]]||{t:0,c:0},pb=prog[m+"|"+DATA[m][b][0]]||{t:0,c:0};
+   const ra=pa.t?(pa.t-pa.c)/pa.t:0.5, rb=pb.t?(pb.t-pb.c)/pb.t:0.5;
+   return (rb-ra)+(Math.random()-0.5)*0.3;});
+ document.querySelectorAll("#modes button").forEach(b=>b.classList.toggle("on",b.textContent===m));
+ show();}
+function cur(){return DATA[mode][order[idx%order.length]]}
+function show(){const[h,p,mean,t,note]=cur();
+ tag.textContent=mode+" · "+(idx%order.length+1)+"/"+order.length;
+ hanzi.textContent=h;pinyin.textContent=p;meanEl(mean);document.getElementById("note").textContent=note;
+ fb.innerHTML="";document.getElementById("cv").style.display="none";stats();}
+function meanEl(m){document.getElementById("mean").textContent=m}
+function next(){idx++;show()}
+function voice(){const vs=speechSynthesis.getVoices();
+ return vs.find(v=>/zh[-_]CN/i.test(v.lang))||vs.find(v=>/^zh/i.test(v.lang))||null}
+function speak(rate){
+ if(!("speechSynthesis" in window)){fb.innerHTML='<span class="bad">אין מנוע דיבור בדפדפן הזה.</span>';return}
+ const doSpeak=()=>{const u=new SpeechSynthesisUtterance(cur()[0].replace(/[？。]/g,""));
+  u.lang="zh-CN";u.rate=rate;u.volume=1;const v=voice();
+  if(v){u.voice=v;fb.textContent="משמיע בקול: "+v.name}
+  else fb.innerHTML='<span class="bad">לא נמצא קול מנדריני במכשיר. התקן נתוני קול סינית: הגדרות ← ניהול כללי ← טקסט לדיבור ← מנוע Google ← התקנת נתוני קול ← סינית (סין).</span>';
+  u.onerror=e=>{fb.innerHTML='<span class="bad">שגיאת השמעה: '+e.error+'</span>'};
+  speechSynthesis.resume();speechSynthesis.speak(u);};
+ if(speechSynthesis.getVoices().length===0){
+  speechSynthesis.onvoiceschanged=()=>{speechSynthesis.onvoiceschanged=null;doSpeak()};
+  setTimeout(doSpeak,600);
+ } else {speechSynthesis.cancel();setTimeout(doSpeak,60);}}
+if("speechSynthesis" in window){speechSynthesis.getVoices();
+ speechSynthesis.onvoiceschanged=()=>speechSynthesis.getVoices();}
+function norm(s){return s.replace(/[？。！?!.，,、\s]/g,"")}
+function listen(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(!SR){fb.innerHTML='<span class="bad">אין זיהוי דיבור בדפדפן הזה — פתח בכרום.</span>';return}
+ const r=new SR();r.lang="zh-CN";r.interimResults=false;r.maxAlternatives=3;
+ micBtn.textContent="🎤 מקשיב… דבר עכשיו";
+ r.onresult=e=>{const alts=[...e.results[0]].map(a=>a.transcript);
+   const target=norm(cur()[0]);
+   const hit=alts.some(a=>norm(a)===target);
+   const key=mode+"|"+cur()[0];const p=prog[key]||{t:0,c:0};
+   p.t++;if(hit)p.c++;prog[key]=p;
+   localStorage.setItem("mandarinProg",JSON.stringify(prog));
+   fb.innerHTML=hit?'<span class="ok">✔ המנוע שמע בדיוק: '+alts[0]+'</span>'
+     :'<span class="bad">המנוע שמע: '+alts.join(" / ")+'</span><br>היעד: '+cur()[0]+' ('+cur()[1]+'). שמע שוב לאט ונסה שוב.';
+   stats();};
+ r.onerror=e=>{fb.innerHTML='<span class="bad">שגיאת מיקרופון: '+e.error+'</span>'};
+ r.onend=()=>{micBtn.textContent="🎤 חזור בקול"};
+ r.start();}
+// --- tone pitch graph: record ~1.6s, autocorrelation pitch track vs template ---
+async function toneGraph(){const t=cur()[3];
+ const cv=document.getElementById("cv");cv.style.display="block";
+ fb.textContent="מקליט… אמור את ההברה פעם אחת, ברור.";
+ try{
+  const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  const ctx=new (window.AudioContext||window.webkitAudioContext)();
+  const src=ctx.createMediaStreamSource(stream),an=ctx.createAnalyser();
+  an.fftSize=2048;src.connect(an);
+  const buf=new Float32Array(an.fftSize),pts=[],t0=performance.now();
+  await new Promise(res=>{const tick=()=>{
+    an.getFloatTimeDomainData(buf);const f=pitch(buf,ctx.sampleRate);
+    if(f)pts.push(f);
+    if(performance.now()-t0<1600)requestAnimationFrame(tick);else res();};tick();});
+  stream.getTracks().forEach(tr=>tr.stop());ctx.close();
+  drawTone(cv,pts,t);
+  fb.innerHTML=t?"הקו הכתום: הטון שלך. הלבן המקווקו: צורת טון "+t+" היעד."
+               :"הקו הכתום: עקומת הגובה שלך. לפריט רב־הברתי אין תבנית אחת — השווה מול ההשמעה.";
+ }catch(e){fb.innerHTML='<span class="bad">אין גישה למיקרופון: '+e.name+'</span>'}}
+function pitch(buf,sr){let rms=0;for(const v of buf)rms+=v*v;rms=Math.sqrt(rms/buf.length);
+ if(rms<0.01)return null;
+ let best=-1,bestC=0;const minP=Math.floor(sr/400),maxP=Math.floor(sr/70);
+ for(let lag=minP;lag<=maxP;lag++){let c=0;for(let i=0;i<buf.length-lag;i++)c+=buf[i]*buf[i+lag];
+  if(c>bestC){bestC=c;best=lag}}
+ return best>0?sr/best:null}
+function drawTone(cv,pts,t){const g=cv.getContext("2d"),W=cv.width,H=cv.height;
+ g.clearRect(0,0,W,H);
+ const tpl={1:[.85,.85],2:[.45,.9],3:[.55,.2,.75],4:[.95,.15]}[t];
+ if(tpl){g.strokeStyle="#e2e8f0";g.setLineDash([6,5]);g.lineWidth=2;g.beginPath();
+  tpl.forEach((y,i)=>{const x=30+i*(W-60)/(tpl.length-1),yy=H-15-y*(H-30);
+   i?g.lineTo(x,yy):g.moveTo(x,yy)});g.stroke();g.setLineDash([])}
+ if(pts.length>2){const lo=Math.min(...pts),hi=Math.max(...pts),rg=Math.max(hi-lo,30);
+  g.strokeStyle="#f59e0b";g.lineWidth=3;g.beginPath();
+  pts.forEach((f,i)=>{const x=30+i*(W-60)/(pts.length-1);
+   const y=H-15-((f-lo)/rg)*(H-30)*0.85-5;i?g.lineTo(x,y):g.moveTo(x,y)});g.stroke()}}
+function stats(){let t=0,c=0;const weak=[];
+ for(const k in prog){t+=prog[k].t;c+=prog[k].c;
+  if(prog[k].t>=2&&prog[k].c/prog[k].t<0.6)weak.push(k.split("|")[1])}
+ document.getElementById("stats").innerHTML=t?
+  "סך ניסיונות: "+t+" · נקלטו נכון: "+c+" ("+Math.round(100*c/t)+"%)"+
+  (weak.length?'<br><span class="weak">לחיזוק: '+weak.slice(0,12).join(" ")+'</span>':"")
+  :"עדיין אין ניסיונות. התחל באבחון — הוא ימפה איפה ההגייה נופלת."}
+const modesEl=document.getElementById("modes");
+MODES.forEach(m=>{const b=document.createElement("button");b.textContent=m;
+ b.onclick=()=>setMode(m);modesEl.appendChild(b)});
+setMode(MODES[0]);
+</script>
+</body>
+</html>
