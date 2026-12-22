@@ -29,6 +29,14 @@ button.on{background:var(--acc);color:#111;font-weight:700}
 canvas{width:100%;height:130px;background:#0b1220;border-radius:14px;margin-top:14px;display:none}
 .stats{margin-top:16px;color:var(--mut);font-size:14px;text-align:center;line-height:1.7}
 .weak{color:#fca5a5}
+details.az{margin-top:18px;background:var(--card);border-radius:16px;padding:14px 16px}
+details.az summary{cursor:pointer;font-weight:700}
+.az p{color:var(--mut);font-size:14px;line-height:1.6}
+.az label{display:block;font-size:14px;margin:10px 0 4px}
+.az input,.az select{width:100%;padding:12px;border-radius:10px;border:1px solid #475569;background:#0b1220;color:var(--ink);font-size:15px;direction:ltr;text-align:left}
+.az .row{justify-content:flex-start}
+.chip{display:inline-block;padding:4px 10px;border-radius:999px;margin:2px;font-size:17px;background:#0b1220}
+.score{font-size:20px;font-weight:800}
 </style>
 </head>
 <body>
@@ -57,6 +65,27 @@ canvas{width:100%;height:130px;background:#0b1220;border-radius:14px;margin-top:
 <div id="fb"></div>
 </div>
 <div class="stats" id="stats"></div>
+<details class="az" id="azBox">
+<summary>⚙️ מנוע הגייה מקצועי (Azure) — <span id="azState">לא הוגדר</span></summary>
+<p>המפתח נשמר רק בדפדפן של הטלפון הזה, לא בקוד ולא ב־GitHub. כשמוגדר מפתח, כפתור המיקרופון שולח את ההקלטה ל־Azure ומקבל ציון הגייה לכל צליל. בלי מפתח, עובד מנוע כרום הרגיל.</p>
+<label for="azKey">מפתח Azure Speech</label>
+<input id="azKey" type="password" autocomplete="off" placeholder="הדבק כאן את המפתח">
+<label for="azRegion">אזור (Region) של המשאב</label>
+<select id="azRegion">
+<option value="swedencentral" selected>Sweden Central (swedencentral)</option>
+<option value="westeurope">West Europe (westeurope)</option>
+<option value="northeurope">North Europe (northeurope)</option>
+<option value="eastus">East US (eastus)</option>
+<option value="westus2">West US 2 (westus2)</option>
+<option value="southeastasia">Southeast Asia (southeastasia)</option>
+<option value="eastasia">East Asia (eastasia)</option>
+</select>
+<div class="row">
+<button onclick="azSave()">שמור מפתח</button>
+<button onclick="azDelete()">מחק מפתח</button>
+</div>
+<p id="azUsage"></p>
+</details>
 </div>
 <script>
 // tone: 1-4 for single-syllable items (for the pitch template), 0 = multi/neutral
@@ -199,7 +228,80 @@ function speak(rate){
 if("speechSynthesis" in window){speechSynthesis.getVoices();
  speechSynthesis.onvoiceschanged=()=>speechSynthesis.getVoices();}
 function norm(s){return s.replace(/[？。！?!.，,、\s]/g,"")}
-function listen(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+// --- Azure Pronunciation Assessment (optional, key stays on this device) ---
+const AZ_QUOTA_SEC=4.5*3600; // stop before the 5h/month free F0 quota
+function azCfg(){try{return JSON.parse(localStorage.getItem("azureCfg")||"{}")}catch(e){return{}}}
+function azUsage(){const m=new Date().toISOString().slice(0,7);
+ let u;try{u=JSON.parse(localStorage.getItem("azureUsage")||"{}")}catch(e){u={}}
+ if(u.month!==m)u={month:m,seconds:0};return u}
+function azRender(){const c=azCfg(),u=azUsage();
+ document.getElementById("azState").textContent=c.key?"מוגדר ✓ ("+c.region+")":"לא הוגדר";
+ if(c.region)document.getElementById("azRegion").value=c.region;
+ document.getElementById("azUsage").textContent=
+  "ניצול החודש (הערכה מהמכשיר): "+Math.round(u.seconds/60)+" מתוך 300 דקות חינם. "+
+  "האפליקציה עוצרת שליחה ל־Azure ב־270 דקות, ובשכבת F0 אין חיוב על חריגה — Azure פשוט מסרב.";}
+function azSave(){const key=document.getElementById("azKey").value.trim();
+ const region=document.getElementById("azRegion").value;
+ if(!key){fb.innerHTML='<span class="bad">לא הוזן מפתח.</span>';return}
+ localStorage.setItem("azureCfg",JSON.stringify({key,region}));
+ document.getElementById("azKey").value="";azRender();
+ fb.innerHTML='<span class="ok">המפתח נשמר על המכשיר. לחץ 🎤 ונסה — הפידבק עכשיו מ־Azure.</span>'}
+function azDelete(){localStorage.removeItem("azureCfg");azRender();
+ fb.textContent="המפתח נמחק מהמכשיר. חזרנו למנוע כרום."}
+let sdkPromise=null;
+function loadSdk(){if(window.SpeechSDK)return Promise.resolve(window.SpeechSDK);
+ if(!sdkPromise)sdkPromise=new Promise((res,rej)=>{
+  const s=document.createElement("script");
+  s.src="https://aka.ms/csspeech/jsbrowserpackageraw";
+  s.onload=()=>res(window.SpeechSDK);s.onerror=()=>{sdkPromise=null;rej(new Error("sdk"))};
+  document.head.appendChild(s)});return sdkPromise}
+function recordResult(hit){const key=mode+"|"+cur()[0];const p=prog[key]||{t:0,c:0};
+ p.t++;if(hit)p.c++;prog[key]=p;
+ localStorage.setItem("mandarinProg",JSON.stringify(prog));stats()}
+async function listenAzure(cfg){
+ const u=azUsage();
+ if(u.seconds>=AZ_QUOTA_SEC){fb.innerHTML='<span class="bad">הגעת לתקרת הבקרה החודשית (270 דקות). עוברים למנוע כרום עד החודש הבא, בלי חיוב.</span>';listenChrome();return}
+ micBtn.textContent="🎤 טוען מנוע Azure…";
+ let SDK;try{SDK=await loadSdk()}catch(e){
+  fb.innerHTML='<span class="bad">לא הצלחתי לטעון את מנוע Azure (אין רשת?). מנסה מנוע כרום.</span>';listenChrome();return}
+ const sc=SDK.SpeechConfig.fromSubscription(cfg.key,cfg.region);
+ sc.speechRecognitionLanguage="zh-CN";
+ const ref=cur()[0].replace(/[？。！?!]/g,"");
+ const pa=new SDK.PronunciationAssessmentConfig(ref,
+  SDK.PronunciationAssessmentGradingSystem.HundredMark,
+  SDK.PronunciationAssessmentGranularity.Phoneme,true);
+ const rec=new SDK.SpeechRecognizer(sc,SDK.AudioConfig.fromDefaultMicrophoneInput());
+ pa.applyTo(rec);
+ micBtn.textContent="🎤 מקשיב (Azure)… דבר עכשיו";
+ const t0=Date.now();
+ rec.recognizeOnceAsync(result=>{
+  micBtn.textContent="🎤 חזור בקול";
+  const secs=Math.min((Date.now()-t0)/1000,30);
+  const uu=azUsage();uu.seconds+=secs;
+  localStorage.setItem("azureUsage",JSON.stringify(uu));azRender();
+  try{
+   if(result.reason!==SDK.ResultReason.RecognizedSpeech){
+    fb.innerHTML='<span class="bad">Azure לא זיהה דיבור ('+result.reason+'). דבר קרוב למיקרופון ונסה שוב. אם זה חוזר, בדוק שהמפתח והאזור תואמים למשאב.</span>';
+    rec.close();return}
+   const pr=SDK.PronunciationAssessmentResult.fromResult(result);
+   const acc=Math.round(pr.accuracyScore),pron=Math.round(pr.pronunciationScore);
+   const words=(pr.detailResult&&pr.detailResult.Words)||[];
+   const chips=words.map(w=>{const a=Math.round(w.PronunciationAssessment.AccuracyScore);
+    const col=a>=80?"var(--ok)":a>=60?"#facc15":"var(--bad)";
+    return '<span class="chip" style="color:'+col+'">'+w.Word+" "+a+"</span>"}).join("");
+   recordResult(acc>=70);
+   fb.innerHTML='<span class="score '+(pron>=80?"ok":pron>=60?"":"bad")+'">ציון הגייה: '+pron+'</span>'+
+    '<br>דיוק צלילים: '+acc+' · שטף: '+Math.round(pr.fluencyScore)+' · שלמות: '+Math.round(pr.completenessScore)+
+    (chips?'<br>'+chips:"")+
+    '<br>Azure שמע: '+(result.text||"—")+' · היעד: '+cur()[0]+' ('+cur()[1]+')';
+  }catch(e){fb.innerHTML='<span class="bad">שגיאת Azure: '+e.message+'</span>'}
+  rec.close();
+ },err=>{micBtn.textContent="🎤 חזור בקול";
+  fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+err+'. בדוק מפתח ואזור, או מחק מפתח כדי לחזור למנוע כרום.</span>';
+  rec.close()});}
+function listen(){const cfg=azCfg();
+ if(cfg.key&&cfg.region)listenAzure(cfg);else listenChrome()}
+function listenChrome(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
  if(!SR){fb.innerHTML='<span class="bad">אין זיהוי דיבור בדפדפן הזה — פתח בכרום.</span>';return}
  const r=new SR();r.lang="zh-CN";r.interimResults=false;r.maxAlternatives=3;
  micBtn.textContent="🎤 מקשיב… דבר עכשיו";
@@ -260,7 +362,7 @@ function stats(){let t=0,c=0;const weak=[];
 const modesEl=document.getElementById("modes");
 MODES.forEach(m=>{const b=document.createElement("button");b.textContent=m;
  b.onclick=()=>setMode(m);modesEl.appendChild(b)});
-setMode(MODES[0]);
+setMode(MODES[0]);azRender();
 </script>
 </body>
 </html>
