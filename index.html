@@ -247,6 +247,14 @@ function recordResult(hit){const key=mode+"|"+cur()[0];const p=prog[key]||{t:0,c
  p.t++;if(hit)p.c++;prog[key]=p;
  localStorage.setItem("mandarinProg",JSON.stringify(prog));stats()}
 // --- microphone toggle: tap to start, tap again to stop immediately ---
+// Quota guard: auto-stop after 5s with no speech at all (accidental tap /
+// nothing heard). Once speech starts, allow finishing: stop after ~2.5s of
+// trailing silence, with an absolute cap scaled to item length so long
+// sentences are never cut at 5s.
+const NO_SPEECH_MS=5000, TRAILING_SILENCE_MS=2500;
+function maxRecMs(){const n=cur()[0].replace(/[？。！?!，,、\s]/g,"").length;
+ return Math.min(30000,Math.max(8000,6000+n*900))}
+const NO_SPEECH_MSG="עצרתי אוטומטית אחרי 5 שניות בלי דיבור, כדי לא לבזבז מכסה. לחץ 🎤 ודבר מיד אחרי הלחיצה.";
 let activeMic=null; // {stop:fn} while listening
 function setMicListening(label){micBtn.textContent=label||"⏹ מקשיב… לחץ שוב לסיום"}
 function setMicIdle(){micBtn.textContent="🎤 חזור בקול";activeMic=null}
@@ -265,17 +273,20 @@ async function listenAzure(cfg){
   SDK.PronunciationAssessmentGranularity.Phoneme,true);
  const rec=new SDK.SpeechRecognizer(sc,SDK.AudioConfig.fromDefaultMicrophoneInput());
  pa.applyTo(rec);
- let lastResult=null,finished=false;
+ let lastResult=null,finished=false,heardSpeech=false;
+ let noSpeechTimer=null,trailTimer=null,capTimer=null;
+ const clearTimers=()=>{[noSpeechTimer,trailTimer,capTimer].forEach(t=>t&&clearTimeout(t))};
  const t0=Date.now();
- const finish=()=>{
-  if(finished)return;finished=true;setMicIdle();
+ const finish=(reason)=>{
+  if(finished)return;finished=true;clearTimers();setMicIdle();
   const secs=Math.min((Date.now()-t0)/1000,30);
   const uu=azUsage();uu.seconds+=secs;
   localStorage.setItem("azureUsage",JSON.stringify(uu));azRender();
   try{rec.stopContinuousRecognitionAsync(()=>{try{rec.close()}catch(e){}},()=>{try{rec.close()}catch(e){}})}catch(e){}
   const result=lastResult;
   if(!result||result.reason!==SDK.ResultReason.RecognizedSpeech){
-   fb.innerHTML='<span class="bad">Azure לא זיהה דיבור. דבר קרוב למיקרופון, אמור את היעד ולחץ שוב לסיום מיד אחרי.</span>';return}
+   fb.innerHTML='<span class="bad">'+(reason==="nospeech"?NO_SPEECH_MSG:
+    "Azure לא זיהה דיבור. דבר קרוב למיקרופון, אמור את היעד ולחץ שוב לסיום מיד אחרי.")+'</span>';return}
   try{
    const pr=SDK.PronunciationAssessmentResult.fromResult(result);
    const acc=Math.round(pr.accuracyScore),pron=Math.round(pr.pronunciationScore);
@@ -290,18 +301,27 @@ async function listenAzure(cfg){
     '<br>Azure שמע: '+(result.text||"—")+' · היעד: '+cur()[0]+' ('+cur()[1]+')'+
     '<br>זמן שנשלח: '+secs.toFixed(1)+' שניות';
   }catch(e){fb.innerHTML='<span class="bad">שגיאת Azure: '+e.message+'</span>'}};
+ const markSpeech=()=>{if(finished)return;
+  if(!heardSpeech){heardSpeech=true;if(noSpeechTimer)clearTimeout(noSpeechTimer)}
+  if(trailTimer)clearTimeout(trailTimer);
+  trailTimer=setTimeout(()=>{if(!finished)stopAndFinish()},TRAILING_SILENCE_MS)};
+ const stopAndFinish=(reason)=>{if(finished)return;
+  micBtn.textContent="⏳ מסיים ומנקד…";
+  // give the recognizer a brief moment to finalize what was said, then finish
+  setTimeout(()=>finish(reason),350)};
+ rec.speechStartDetected=()=>markSpeech();
+ rec.recognizing=()=>markSpeech();
  rec.recognized=(s,e)=>{if(e.result&&e.result.reason===SDK.ResultReason.RecognizedSpeech){lastResult=e.result;finish()}};
- rec.canceled=(s,e)=>{if(!finished){finished=true;setMicIdle();
+ rec.canceled=(s,e)=>{if(!finished){finished=true;clearTimers();setMicIdle();
   fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+(e.errorDetails||e.reason)+'. בדוק מפתח ואזור, או מחק מפתח כדי לחזור למנוע כרום.</span>';
   try{rec.close()}catch(err){}}};
- activeMic={stop:()=>{micBtn.textContent="⏳ מסיים ומנקד…";
-   // give the recognizer a brief moment to finalize what was said, then finish
-   setTimeout(finish,350)}};
+ activeMic={stop:()=>stopAndFinish()};
  setMicListening("⏹ מקשיב (Azure)… דבר, ולחץ שוב לסיום");
- rec.startContinuousRecognitionAsync(()=>{},err=>{if(!finished){finished=true;setMicIdle();
+ rec.startContinuousRecognitionAsync(()=>{},err=>{if(!finished){finished=true;clearTimers();setMicIdle();
   fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+err+'</span>';try{rec.close()}catch(e){}}});
- // safety: auto-stop after 20s so quota is never burned by a forgotten mic
- setTimeout(()=>{if(activeMic&&!finished)activeMic.stop()},20000);}
+ // quota guards: 5s of no speech -> auto-stop; absolute cap scaled to length
+ noSpeechTimer=setTimeout(()=>{if(!finished&&!heardSpeech)stopAndFinish("nospeech")},NO_SPEECH_MS);
+ capTimer=setTimeout(()=>{if(!finished)stopAndFinish()},maxRecMs());}
 function listen(){
  if(activeMic){activeMic.stop();return}
  const cfg=azCfg();
@@ -309,10 +329,18 @@ function listen(){
 function listenChrome(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
  if(!SR){fb.innerHTML='<span class="bad">אין זיהוי דיבור בדפדפן הזה — פתח בכרום.</span>';return}
  const r=new SR();r.lang="zh-CN";r.interimResults=true;r.maxAlternatives=3;
- let got=false;
+ let got=false,heardSpeech=false,noSpeech=false,ended=false;
+ let noSpeechTimer=null,trailTimer=null,capTimer=null;
+ const clearTimers=()=>{[noSpeechTimer,trailTimer,capTimer].forEach(t=>t&&clearTimeout(t))};
+ const stopRec=()=>{try{r.stop()}catch(e){}};
+ const markSpeech=()=>{if(ended)return;
+  if(!heardSpeech){heardSpeech=true;if(noSpeechTimer)clearTimeout(noSpeechTimer)}
+  if(trailTimer)clearTimeout(trailTimer);
+  trailTimer=setTimeout(stopRec,TRAILING_SILENCE_MS)};
  setMicListening("⏹ מקשיב… דבר, ולחץ שוב לסיום");
- activeMic={stop:()=>{try{r.stop()}catch(e){}}};
- r.onresult=e=>{
+ activeMic={stop:stopRec};
+ r.onspeechstart=markSpeech;
+ r.onresult=e=>{markSpeech();
    const last=e.results[e.results.length-1];
    if(!last.isFinal)return;
    got=true;
@@ -322,10 +350,15 @@ function listenChrome(){const SR=window.SpeechRecognition||window.webkitSpeechRe
    recordResult(hit);
    fb.innerHTML=hit?'<span class="ok">✔ המנוע שמע בדיוק: '+alts[0]+'</span>'
      :'<span class="bad">המנוע שמע: '+alts.join(" / ")+'</span><br>היעד: '+cur()[0]+' ('+cur()[1]+'). שמע שוב לאט ונסה שוב.';};
- r.onerror=e=>{if(e.error!=="aborted")fb.innerHTML='<span class="bad">שגיאת מיקרופון: '+e.error+'</span>'};
- r.onend=()=>{setMicIdle();
-   if(!got&&!fb.innerHTML)fb.innerHTML='<span class="bad">לא נקלט דיבור. נסה שוב, קרוב למיקרופון.</span>'};
- r.start();}
+ r.onerror=e=>{if(e.error==="no-speech"){noSpeech=true;return}
+   if(e.error!=="aborted")fb.innerHTML='<span class="bad">שגיאת מיקרופון: '+e.error+'</span>'};
+ r.onend=()=>{ended=true;clearTimers();setMicIdle();
+   if(!got)fb.innerHTML='<span class="bad">'+(noSpeech||!heardSpeech?NO_SPEECH_MSG:
+    "לא נקלט דיבור. נסה שוב, קרוב למיקרופון.")+'</span>'};
+ r.start();
+ // quota guards: 5s of no speech -> auto-stop; absolute cap scaled to length
+ noSpeechTimer=setTimeout(()=>{if(!ended&&!heardSpeech){noSpeech=true;stopRec()}},NO_SPEECH_MS);
+ capTimer=setTimeout(stopRec,maxRecMs());}
 // --- tone pitch graph: record ~1.6s, autocorrelation pitch track vs template ---
 async function toneGraph(){const t=cur()[3];
  const cv=document.getElementById("cv");cv.style.display="block";
