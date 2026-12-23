@@ -233,7 +233,7 @@ function azSave(){const key=document.getElementById("azKey").value.trim();
  if(!key){fb.innerHTML='<span class="bad">לא הוזן מפתח.</span>';return}
  localStorage.setItem("azureCfg",JSON.stringify({key,region}));
  document.getElementById("azKey").value="";azRender();
- fb.innerHTML='<span class="ok">המפתח נשמר על המכשיר. לחץ 🎤 ונסה — הפידבק עכשיו מ־Azure.</span>'}
+ loadSdk().catch(()=>{});fb.innerHTML='<span class="ok">המפתח נשמר על המכשיר. לחץ 🎤 ונסה — הפידבק עכשיו מ־Azure.</span>'}
 function azDelete(){localStorage.removeItem("azureCfg");azRender();
  fb.textContent="המפתח נמחק מהמכשיר. חזרנו למנוע כרום."}
 let sdkPromise=null;
@@ -261,7 +261,14 @@ function setMicIdle(){micBtn.textContent="🎤 חזור בקול";activeMic=null
 async function listenAzure(cfg){
  const u=azUsage();
  if(u.seconds>=AZ_QUOTA_SEC){fb.innerHTML='<span class="bad">הגעת לתקרת הבקרה החודשית (270 דקות). עוברים למנוע כרום עד החודש הבא, בלי חיוב.</span>';listenChrome();return}
- setMicListening("🎤 טוען מנוע Azure…");
+ // Two-state UX: "opening" until the Azure session actually started and the
+ // mic is live; only then "ready — speak now". Timers and quota counting
+ // start at mic-live, not at tap, so SDK load / mic-open latency on Android
+ // does not eat the speaking window or make the user speak into a dead mic.
+ let stopRequested=false;
+ activeMic={stop:()=>{stopRequested=true;if(stopFn)stopFn()}};
+ setMicListening("🎤 פותח מיקרופון… רגע");
+ fb.textContent="מתחבר ל־Azure ופותח מיקרופון…";
  let SDK;try{SDK=await loadSdk()}catch(e){
   setMicIdle();
   fb.innerHTML='<span class="bad">לא הצלחתי לטעון את מנוע Azure (אין רשת?). מנסה מנוע כרום.</span>';listenChrome();return}
@@ -273,20 +280,20 @@ async function listenAzure(cfg){
   SDK.PronunciationAssessmentGranularity.Phoneme,true);
  const rec=new SDK.SpeechRecognizer(sc,SDK.AudioConfig.fromDefaultMicrophoneInput());
  pa.applyTo(rec);
- let lastResult=null,finished=false,heardSpeech=false;
- let noSpeechTimer=null,trailTimer=null,capTimer=null;
- const clearTimers=()=>{[noSpeechTimer,trailTimer,capTimer].forEach(t=>t&&clearTimeout(t))};
- const t0=Date.now();
+ let lastResult=null,finished=false,heardSpeech=false,micLive=false,t0=null,stopFn=null;
+ let pendingReason=null,stopSent=false;
+ let noSpeechTimer=null,trailTimer=null,capTimer=null,finalTimer=null;
+ const clearTimers=()=>{[noSpeechTimer,trailTimer,capTimer,finalTimer].forEach(t=>t&&clearTimeout(t))};
  const finish=(reason)=>{
   if(finished)return;finished=true;clearTimers();setMicIdle();
-  const secs=Math.min((Date.now()-t0)/1000,30);
-  const uu=azUsage();uu.seconds+=secs;
-  localStorage.setItem("azureUsage",JSON.stringify(uu));azRender();
-  try{rec.stopContinuousRecognitionAsync(()=>{try{rec.close()}catch(e){}},()=>{try{rec.close()}catch(e){}})}catch(e){}
+  const secs=t0?Math.min((Date.now()-t0)/1000,30):0;
+  if(secs>0){const uu=azUsage();uu.seconds+=secs;
+   localStorage.setItem("azureUsage",JSON.stringify(uu));azRender()}
+  try{rec.close()}catch(e){}
   const result=lastResult;
   if(!result||result.reason!==SDK.ResultReason.RecognizedSpeech){
    fb.innerHTML='<span class="bad">'+(reason==="nospeech"?NO_SPEECH_MSG:
-    "Azure לא זיהה דיבור. דבר קרוב למיקרופון, אמור את היעד ולחץ שוב לסיום מיד אחרי.")+'</span>';return}
+    "Azure לא זיהה דיבור. חכה להודעת \"מוכן — דבר עכשיו\", דבר קרוב למיקרופון, ולחץ שוב לסיום מיד אחרי.")+'</span>';return}
   try{
    const pr=SDK.PronunciationAssessmentResult.fromResult(result);
    const acc=Math.round(pr.accuracyScore),pron=Math.round(pr.pronunciationScore);
@@ -301,27 +308,42 @@ async function listenAzure(cfg){
     '<br>Azure שמע: '+(result.text||"—")+' · היעד: '+cur()[0]+' ('+cur()[1]+')'+
     '<br>זמן שנשלח: '+secs.toFixed(1)+' שניות';
   }catch(e){fb.innerHTML='<span class="bad">שגיאת Azure: '+e.message+'</span>'}};
+ // Stop properly: ask Azure to stop and WAIT for the final recognized
+ // result (or session stop / 4s timeout) before scoring. The old code waited
+ // only 350ms and discarded audio whose result had not arrived yet.
+ const stopAndFinish=(reason)=>{if(finished||stopSent)return;stopSent=true;pendingReason=reason;
+  micBtn.textContent="⏳ מסיים ומנקד…";
+  if(lastResult){finish(reason);return}
+  finalTimer=setTimeout(()=>finish(pendingReason),4000);
+  try{rec.stopContinuousRecognitionAsync(()=>{if(lastResult)finish(pendingReason);
+    else setTimeout(()=>finish(pendingReason),600)},
+   ()=>finish(pendingReason))}catch(e){finish(pendingReason)}};
+ stopFn=stopAndFinish;
  const markSpeech=()=>{if(finished)return;
   if(!heardSpeech){heardSpeech=true;if(noSpeechTimer)clearTimeout(noSpeechTimer)}
   if(trailTimer)clearTimeout(trailTimer);
   trailTimer=setTimeout(()=>{if(!finished)stopAndFinish()},TRAILING_SILENCE_MS)};
- const stopAndFinish=(reason)=>{if(finished)return;
-  micBtn.textContent="⏳ מסיים ומנקד…";
-  // give the recognizer a brief moment to finalize what was said, then finish
-  setTimeout(()=>finish(reason),350)};
- rec.speechStartDetected=()=>markSpeech();
- rec.recognizing=()=>markSpeech();
- rec.recognized=(s,e)=>{if(e.result&&e.result.reason===SDK.ResultReason.RecognizedSpeech){lastResult=e.result;finish()}};
- rec.canceled=(s,e)=>{if(!finished){finished=true;clearTimers();setMicIdle();
-  fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+(e.errorDetails||e.reason)+'. בדוק מפתח ואזור, או מחק מפתח כדי לחזור למנוע כרום.</span>';
-  try{rec.close()}catch(err){}}};
- activeMic={stop:()=>stopAndFinish()};
- setMicListening("⏹ מקשיב (Azure)… דבר, ולחץ שוב לסיום");
- rec.startContinuousRecognitionAsync(()=>{},err=>{if(!finished){finished=true;clearTimers();setMicIdle();
-  fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+err+'</span>';try{rec.close()}catch(e){}}});
- // quota guards: 5s of no speech -> auto-stop; absolute cap scaled to length
- noSpeechTimer=setTimeout(()=>{if(!finished&&!heardSpeech)stopAndFinish("nospeech")},NO_SPEECH_MS);
- capTimer=setTimeout(()=>{if(!finished)stopAndFinish()},maxRecMs());}
+ const micReady=()=>{if(micLive||finished)return;micLive=true;t0=Date.now();
+  setMicListening("⏹ מוכן — דבר עכשיו, ולחץ שוב לסיום");
+  fb.innerHTML='<span class="ok">🎤 המיקרופון פתוח — דבר עכשיו.</span>';
+  if(navigator.vibrate)navigator.vibrate(40);
+  // quota guards start only now that the mic is actually live
+  noSpeechTimer=setTimeout(()=>{if(!finished&&!heardSpeech)stopAndFinish("nospeech")},NO_SPEECH_MS);
+  capTimer=setTimeout(()=>{if(!finished)stopAndFinish()},maxRecMs());
+  if(stopRequested)stopAndFinish()};
+ rec.sessionStarted=()=>micReady();
+ rec.speechStartDetected=()=>{micReady();markSpeech()};
+ rec.recognizing=()=>{micReady();markSpeech()};
+ rec.recognized=(s,e)=>{if(e.result&&e.result.reason===SDK.ResultReason.RecognizedSpeech){
+   lastResult=e.result;if(stopSent||pendingReason!==null)finish(pendingReason);else finish()}};
+ rec.canceled=(s,e)=>{if(!finished){
+   if(lastResult){finish(pendingReason);return}
+   finished=true;clearTimers();setMicIdle();
+   fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+(e.errorDetails||e.reason)+'. בדוק מפתח ואזור, או מחק מפתח כדי לחזור למנוע כרום.</span>';
+   try{rec.close()}catch(err){}}};
+ rec.startContinuousRecognitionAsync(()=>{micReady()},
+  err=>{if(!finished){finished=true;clearTimers();setMicIdle();
+   fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+err+'</span>';try{rec.close()}catch(e){}}});}
 function listen(){
  if(activeMic){activeMic.stop();return}
  const cfg=azCfg();
@@ -329,16 +351,22 @@ function listen(){
 function listenChrome(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
  if(!SR){fb.innerHTML='<span class="bad">אין זיהוי דיבור בדפדפן הזה — פתח בכרום.</span>';return}
  const r=new SR();r.lang="zh-CN";r.interimResults=true;r.maxAlternatives=3;
- let got=false,heardSpeech=false,noSpeech=false,ended=false;
+ let got=false,heardSpeech=false,noSpeech=false,ended=false,micLive=false;
  let noSpeechTimer=null,trailTimer=null,capTimer=null;
  const clearTimers=()=>{[noSpeechTimer,trailTimer,capTimer].forEach(t=>t&&clearTimeout(t))};
- const stopRec=()=>{try{r.stop()}catch(e){}};
+ const stopRec=()=>{micBtn.textContent="⏳ מסיים…";try{r.stop()}catch(e){}};
  const markSpeech=()=>{if(ended)return;
   if(!heardSpeech){heardSpeech=true;if(noSpeechTimer)clearTimeout(noSpeechTimer)}
   if(trailTimer)clearTimeout(trailTimer);
   trailTimer=setTimeout(stopRec,TRAILING_SILENCE_MS)};
- setMicListening("⏹ מקשיב… דבר, ולחץ שוב לסיום");
+ setMicListening("🎤 פותח מיקרופון… רגע");
  activeMic={stop:stopRec};
+ r.onstart=()=>{if(micLive)return;micLive=true;
+  setMicListening("⏹ מוכן — דבר עכשיו, ולחץ שוב לסיום");
+  fb.innerHTML='<span class="ok">🎤 המיקרופון פתוח — דבר עכשיו.</span>';
+  if(navigator.vibrate)navigator.vibrate(40);
+  noSpeechTimer=setTimeout(()=>{if(!ended&&!heardSpeech){noSpeech=true;stopRec()}},NO_SPEECH_MS);
+  capTimer=setTimeout(stopRec,maxRecMs())};
  r.onspeechstart=markSpeech;
  r.onresult=e=>{markSpeech();
    const last=e.results[e.results.length-1];
@@ -354,11 +382,8 @@ function listenChrome(){const SR=window.SpeechRecognition||window.webkitSpeechRe
    if(e.error!=="aborted")fb.innerHTML='<span class="bad">שגיאת מיקרופון: '+e.error+'</span>'};
  r.onend=()=>{ended=true;clearTimers();setMicIdle();
    if(!got)fb.innerHTML='<span class="bad">'+(noSpeech||!heardSpeech?NO_SPEECH_MSG:
-    "לא נקלט דיבור. נסה שוב, קרוב למיקרופון.")+'</span>'};
- r.start();
- // quota guards: 5s of no speech -> auto-stop; absolute cap scaled to length
- noSpeechTimer=setTimeout(()=>{if(!ended&&!heardSpeech){noSpeech=true;stopRec()}},NO_SPEECH_MS);
- capTimer=setTimeout(stopRec,maxRecMs());}
+    "לא נקלט דיבור. חכה להודעת \"מוכן — דבר עכשיו\" ונסה שוב, קרוב למיקרופון.")+'</span>'};
+ r.start();}
 // --- tone pitch graph: record ~1.6s, autocorrelation pitch track vs template ---
 async function toneGraph(){const t=cur()[3];
  const cv=document.getElementById("cv");cv.style.display="block";
@@ -404,7 +429,7 @@ function stats(){let t=0,c=0;const weak=[];
 const modesEl=document.getElementById("modes");
 MODES.forEach(m=>{const b=document.createElement("button");b.textContent=m;
  b.onclick=()=>setMode(m);modesEl.appendChild(b)});
-setMode(MODES[0]);azRender();
+setMode(MODES[0]);azRender();if(azCfg().key)loadSdk().catch(()=>{}); // pre-warm Azure SDK so first tap is not spent loading it
 </script>
 </body>
 </html>
