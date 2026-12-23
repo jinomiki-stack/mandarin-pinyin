@@ -12,6 +12,7 @@ h1{font-size:24px;margin:4px 0 2px}.sub{color:var(--mut);font-size:14px;margin-b
 .modes{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
 button{border:0;border-radius:14px;padding:12px 16px;font-size:16px;cursor:pointer;background:#334155;color:var(--ink)}
 button.on{background:var(--acc);color:#111;font-weight:700}
+button:disabled{opacity:.35;cursor:default}
 .card{background:var(--card);border-radius:20px;padding:22px 18px;text-align:center}
 .tag{color:var(--acc);font-size:13px;font-weight:700}
 .hanzi{font-size:64px;line-height:1.2;margin:10px 0 2px;direction:ltr}
@@ -59,6 +60,7 @@ details.az summary{cursor:pointer;font-weight:700}
 </div>
 <div class="row">
 <button onclick="toneGraph()">📈 גרף טון (הקלטה קצרה)</button>
+<button id="prevBtn" onclick="prev()" disabled>הקודם →</button>
 <button onclick="next()">הבא ←</button>
 </div>
 <canvas id="cv" width="560" height="130"></canvas>
@@ -119,9 +121,15 @@ const DATA={
 };
 const MODES=Object.keys(DATA);
 let mode=MODES[0], idx=0, order=[];
+// Navigation history within the current mode/session: order is shuffled
+// (weak items first), so "previous" must return to the item actually
+// visited before, not simply idx-1. navHist holds visited idx values,
+// navPos points at the current one; Next after going back walks forward
+// through the same history before advancing to a new item.
+let navHist=[0], navPos=0;
 let prog=JSON.parse(localStorage.getItem("mandarinProg")||"{}");
 function shuffle(a){for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a}
-function setMode(m){mode=m;idx=0;
+function setMode(m){mode=m;idx=0;navHist=[0];navPos=0;
  // weak items first: sort by error rate desc, keep some randomness
  order=DATA[m].map((_,i)=>i).sort((a,b)=>{
    const pa=prog[m+"|"+DATA[m][a][0]]||{t:0,c:0},pb=prog[m+"|"+DATA[m][b][0]]||{t:0,c:0};
@@ -135,7 +143,8 @@ function show(){const[h,p,mean,t,note]=cur();
  hanzi.textContent=h;pinyin.textContent=p;meanEl(mean);document.getElementById("note").textContent=note;
  const hintEl=document.getElementById("hint"),hint=anchorHint(p,mode.startsWith("פיניאן"));
  hintEl.innerHTML=hint;hintEl.style.display=hint?"block":"none";
- fb.innerHTML="";document.getElementById("cv").style.display="none";stats();}
+ fb.innerHTML="";document.getElementById("cv").style.display="none";
+ document.getElementById("prevBtn").disabled=navPos<=0;stats();}
 function meanEl(m){document.getElementById("mean").textContent=m}
 // English anchor hints: approximate English sounds for non-transparent pinyin.
 // Returns "" for transparent items so simple words stay uncluttered.
@@ -198,7 +207,11 @@ function anchorHint(p,force){
   if(!H.length)H.push('הגה בדיוק כמו שהפיניאן נכתב, טון ברור');
  }
  return H.length?'עוגן הגייה (בקירוב): '+H.join(' · '):""}
-function next(){idx++;show()}
+function next(){
+ if(navPos<navHist.length-1){navPos++;idx=navHist[navPos]} // walk forward again after going back
+ else{idx++;navHist.push(idx);navPos=navHist.length-1}
+ show()}
+function prev(){if(navPos<=0)return;navPos--;idx=navHist[navPos];show()}
 function voice(){const vs=speechSynthesis.getVoices();
  return vs.find(v=>/zh[-_]CN/i.test(v.lang))||vs.find(v=>/^zh/i.test(v.lang))||null}
 function speak(rate){
