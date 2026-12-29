@@ -38,6 +38,10 @@ details.az summary{cursor:pointer;font-weight:700}
 .az .row{justify-content:flex-start}
 .chip{display:inline-block;padding:4px 10px;border-radius:999px;margin:2px;font-size:17px;background:#0b1220}
 .score{font-size:20px;font-weight:800}
+#micMeter{height:12px;background:#0b1220;border-radius:999px;margin:14px auto 0;max-width:420px;overflow:hidden;display:none}
+#micLevel{height:100%;width:0%;background:linear-gradient(90deg,#22c55e 55%,#facc15 80%,#f87171);transition:width .06s linear}
+.diag{color:var(--mut);font-size:13px}
+#fb audio{width:100%;max-width:420px;margin-top:10px}
 </style>
 </head>
 <body>
@@ -64,6 +68,7 @@ details.az summary{cursor:pointer;font-weight:700}
 <button onclick="next()">הבא ←</button>
 </div>
 <canvas id="cv" width="560" height="130"></canvas>
+<div id="micMeter"><div id="micLevel"></div></div>
 <div id="fb"></div>
 </div>
 <div class="stats" id="stats"></div>
@@ -271,7 +276,7 @@ const NO_SPEECH_MSG="עצרתי אוטומטית אחרי 5 שניות בלי ד
 let activeMic=null; // {stop:fn} while listening
 function setMicListening(label){micBtn.textContent=label||"⏹ מקשיב… לחץ שוב לסיום"}
 function setMicIdle(){micBtn.textContent="🎤 חזור בקול";activeMic=null}
-async function listenAzure(cfg){
+async function listenAzureStream(cfg){
  const u=azUsage();
  if(u.seconds>=AZ_QUOTA_SEC){fb.innerHTML='<span class="bad">הגעת לתקרת הבקרה החודשית (270 דקות). עוברים למנוע כרום עד החודש הבא, בלי חיוב.</span>';listenChrome();return}
  // Two-state UX: "opening" until the Azure session actually started and the
@@ -336,9 +341,11 @@ async function listenAzure(cfg){
  const stopAndFinish=(reason)=>{if(finished||stopSent)return;stopSent=true;pendingReason=reason;
   micBtn.textContent="⏳ מסיים ומנקד…";
   if(lastResult){finish(reason);return}
-  finalTimer=setTimeout(()=>finish(pendingReason),4000);
-  try{rec.stopContinuousRecognitionAsync(()=>{if(lastResult)finish(pendingReason);
-    else setTimeout(()=>finish(pendingReason),600)},
+  finalTimer=setTimeout(()=>finish(pendingReason),6000);
+  // Do NOT finish on the stop callback: Azure's final result for a short
+  // syllable often arrives after it. Wait for recognized/sessionStopped,
+  // with the 6s timer above only as a last resort.
+  try{rec.stopContinuousRecognitionAsync(()=>{if(lastResult)finish(pendingReason)},
    ()=>finish(pendingReason))}catch(e){finish(pendingReason)}};
  stopFn=stopAndFinish;
  const markSpeech=()=>{if(finished)return;
@@ -354,6 +361,7 @@ async function listenAzure(cfg){
   capTimer=setTimeout(()=>{if(!finished)stopAndFinish()},maxRecMs());
   if(stopRequested)stopAndFinish()};
  rec.sessionStarted=()=>micReady();
+ rec.sessionStopped=()=>{if(stopSent)finish(pendingReason)};
  rec.speechStartDetected=()=>{micReady();markSpeech()};
  rec.recognizing=(s,e)=>{micReady();
   if(e.result&&e.result.text&&e.result.text.trim())markSpeech()};
@@ -371,6 +379,214 @@ async function listenAzure(cfg){
  rec.startContinuousRecognitionAsync(()=>{micReady()},
   err=>{if(!finished){finished=true;clearTimers();setMicIdle();
    fb.innerHTML='<span class="bad">שגיאת חיבור ל־Azure: '+err+'</span>';try{rec.close()}catch(e){}}});}
+// --- Professional capture pipeline (record first, then assess) ---
+// Language apps do not stream a live mic straight into a recognizer and
+// hope. They capture the utterance locally with a level meter and VAD,
+// keep pre-roll so the first consonant is not clipped, trim silence with
+// padding, normalize level, and only then send a clean 16 kHz mono clip
+// for scoring. If scoring returns empty, the same recording can be
+// retried in a second form instead of being lost. That is this pipeline;
+// the old continuous-stream path remains only as a fallback.
+let micStream=null,micCtx=null,micIdleTimer=null,lastTakeUrl=null;
+async function getMicStream(){
+ if(micStream&&micStream.getAudioTracks().some(t=>t.readyState==="live"))return micStream;
+ // Explicit capture profile for an isolated pronunciation drill:
+ // mono, browser noise suppression + AGC on (speech-optimized, helps in
+ // a car/room), echo cancellation on because the model voice plays from
+ // the same speaker right before recording. We still normalize level
+ // ourselves afterwards; aggressive extra denoising is avoided because
+ // it eats fricatives (zh/ch/sh/x) and hurts assessment.
+ micStream=await navigator.mediaDevices.getUserMedia({audio:{
+  channelCount:{ideal:1},echoCancellation:true,noiseSuppression:true,
+  autoGainControl:true}});
+ return micStream}
+function micSettingsText(){try{const t=micStream&&micStream.getAudioTracks()[0];
+ const s=t&&t.getSettings?t.getSettings():{};
+ const yn=v=>v===undefined?"?":v?"כן":"לא";
+ return "סינון רעשים: "+yn(s.noiseSuppression)+" · הגבר אוטומטי: "+yn(s.autoGainControl)+
+  " · ביטול הד: "+yn(s.echoCancellation)}catch(e){return ""}}
+function mergeChunks(chunks){let n=0;chunks.forEach(c=>n+=c.length);
+ const out=new Float32Array(n);let o=0;chunks.forEach(c=>{out.set(c,o);o+=c.length});return out}
+// Pure DSP: high-pass, VAD trim with padding, downsample to 16 kHz,
+// peak-normalize. Returns processed samples + diagnostics.
+function processTake(raw,sr,trim){
+ // 80 Hz one-pole high-pass: removes rumble/handling noise, keeps voice.
+ const hp=new Float32Array(raw.length);const a=1/(1+2*Math.PI*80/sr);
+ let prevIn=0,prevOut=0;
+ for(let i=0;i<raw.length;i++){const y=a*(prevOut+raw[i]-prevIn);
+  hp[i]=y;prevIn=raw[i];prevOut=y}
+ const frame=Math.max(1,Math.round(sr*0.02)),frames=[];
+ for(let i=0;i+frame<=hp.length;i+=frame){let s=0,p=0;
+  for(let j=i;j<i+frame;j++){s+=hp[j]*hp[j];p=Math.max(p,Math.abs(hp[j]))}
+  frames.push({rms:Math.sqrt(s/frame),peak:p})}
+ const sorted=frames.map(f=>f.rms).sort((x,y)=>x-y);
+ const noise=sorted.length?sorted[Math.floor(sorted.length*0.2)]:0;
+ const thr=Math.max(0.008,noise*3);
+ let first=-1,last=-1,peak=0;
+ frames.forEach((f,i)=>{peak=Math.max(peak,f.peak);
+  if(f.rms>thr){if(first<0)first=i;last=i}});
+ const speech=first>=0&&peak>=0.02;
+ let start=0,end=hp.length;
+ if(trim&&speech){start=Math.max(0,first*frame-Math.round(sr*0.30));
+  end=Math.min(hp.length,(last+1)*frame+Math.round(sr*0.35))}
+ const seg=hp.subarray(start,end);
+ // Downsample to 16 kHz with box averaging (simple anti-aliasing).
+ const ratio=sr/16000,outLen=Math.max(1,Math.floor(seg.length/ratio));
+ const out=new Float32Array(outLen);let outPeak=0;
+ for(let i=0;i<outLen;i++){const s0=Math.floor(i*ratio),s1=Math.max(s0+1,Math.floor((i+1)*ratio));
+  let s=0;for(let j=s0;j<s1&&j<seg.length;j++)s+=seg[j];
+  out[i]=s/(s1-s0);outPeak=Math.max(outPeak,Math.abs(out[i]))}
+ // Normalize peak to about -3 dBFS, gain capped so noise is not pumped.
+ const gain=outPeak>0.01?Math.min(20,0.72/outPeak):1;
+ const pad=Math.round(16000*0.25),padded=new Float32Array(outLen+pad*2);
+ for(let i=0;i<outLen;i++)padded[pad+i]=Math.max(-1,Math.min(1,out[i]*gain));
+ return{samples:padded,speech,peak,noise,
+  speechSec:speech?((last-first+1)*frame)/sr:0,
+  sentSec:padded.length/16000,gain}}
+function pcm16(samples){const buf=new ArrayBuffer(samples.length*2);
+ const v=new DataView(buf);
+ for(let i=0;i<samples.length;i++)v.setInt16(i*2,
+  Math.round(Math.max(-1,Math.min(1,samples[i]))*32767),true);
+ return new Uint8Array(buf)}
+function wavUrl(samples){const pcm=pcm16(samples),buf=new ArrayBuffer(44+pcm.length);
+ const v=new DataView(buf);const wstr=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+ wstr(0,"RIFF");v.setUint32(4,36+pcm.length,true);wstr(8,"WAVEfmt ");
+ v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+ v.setUint32(24,16000,true);v.setUint32(28,32000,true);
+ v.setUint16(32,2,true);v.setUint16(34,16,true);wstr(36,"data");
+ v.setUint32(40,pcm.length,true);new Uint8Array(buf,44).set(pcm);
+ if(lastTakeUrl)URL.revokeObjectURL(lastTakeUrl);
+ lastTakeUrl=URL.createObjectURL(new Blob([buf],{type:"audio/wav"}));
+ return lastTakeUrl}
+function assessClip(SDK,cfg,ref,samples){
+ return new Promise((resolve,reject)=>{
+  const sc=SDK.SpeechConfig.fromSubscription(cfg.key,cfg.region);
+  sc.speechRecognitionLanguage="zh-CN";
+  try{sc.outputFormat=SDK.OutputFormat.Detailed}catch(e){}
+  try{sc.setProperty(SDK.PropertyId.SpeechServiceConnection_InitialSilenceTimeoutMs,"5000");
+   sc.setProperty(SDK.PropertyId.SpeechServiceConnection_EndSilenceTimeoutMs,"1500");
+   sc.setProperty(SDK.PropertyId.Speech_SegmentationSilenceTimeoutMs,"1000")}catch(e){}
+  const pa=new SDK.PronunciationAssessmentConfig(ref,
+   SDK.PronunciationAssessmentGradingSystem.HundredMark,
+   SDK.PronunciationAssessmentGranularity.Phoneme,true);
+  const fmt=SDK.AudioStreamFormat.getWaveFormatPCM(16000,16,1);
+  const push=SDK.AudioInputStream.createPushStream(fmt);
+  const rec=new SDK.SpeechRecognizer(sc,SDK.AudioConfig.fromStreamInput(push));
+  pa.applyTo(rec);
+  const bytes=pcm16(samples);
+  for(let i=0;i<bytes.length;i+=8192)push.write(bytes.subarray(i,i+8192));
+  push.close();
+  rec.recognizeOnceAsync(r=>{try{rec.close()}catch(e){}resolve(r)},
+   e=>{try{rec.close()}catch(x){}reject(e)})})}
+function clipScores(SDK,result){
+ if(!result||result.reason!==SDK.ResultReason.RecognizedSpeech)return null;
+ if(!result.text||!result.text.trim())return null;
+ const pr=SDK.PronunciationAssessmentResult.fromResult(result);
+ if(!Number.isFinite(pr.accuracyScore)||!Number.isFinite(pr.pronunciationScore))return null;
+ return pr}
+async function listenAzure(cfg){
+ const u=azUsage();
+ if(u.seconds>=AZ_QUOTA_SEC){fb.innerHTML='<span class="bad">הגעת לתקרת הבקרה החודשית (270 דקות). עוברים למנוע כרום עד החודש הבא, בלי חיוב.</span>';listenChrome();return}
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+  listenAzureStream(cfg);return}
+ if("speechSynthesis" in window)speechSynthesis.cancel();
+ let stopRequested=false,finished=false;
+ activeMic={stop:()=>{stopRequested=true;if(stopCapture)stopCapture()}};
+ setMicListening("🎤 פותח מיקרופון… רגע");
+ fb.textContent="פותח מיקרופון…";
+ let stream;try{stream=await getMicStream()}catch(e){
+  setMicIdle();
+  fb.innerHTML='<span class="bad">אין גישה למיקרופון ('+e.name+'). בדוק בהגדרות Chrome שהאתר מורשה למיקרופון, ונסה שוב.</span>';return}
+ clearTimeout(micIdleTimer);
+ if(!micCtx)micCtx=new (window.AudioContext||window.webkitAudioContext)();
+ try{await micCtx.resume()}catch(e){}
+ const sr=micCtx.sampleRate;
+ const src=micCtx.createMediaStreamSource(stream);
+ const proc=micCtx.createScriptProcessor(4096,1,1);
+ const mute=micCtx.createGain();mute.gain.value=0;
+ const chunks=[];let ready=false,heard=false,noiseEst=0.004,lastSpeechAt=0;
+ let noSpeechTimer=null,capTimer=null,trailTimer=null,stopCapture=null;
+ const meter=document.getElementById("micMeter"),level=document.getElementById("micLevel");
+ meter.style.display="block";level.style.width="0%";
+ const cleanup=()=>{clearTimeout(noSpeechTimer);clearTimeout(capTimer);
+  clearTimeout(trailTimer);meter.style.display="none";
+  try{proc.disconnect()}catch(e){}try{src.disconnect()}catch(e){}
+  // Keep the mic warm briefly so the next attempt has no reopen/AGC
+  // ramp; release it after 90 s idle for privacy and battery.
+  micIdleTimer=setTimeout(()=>{if(micStream){
+   micStream.getTracks().forEach(t=>t.stop());micStream=null}},90000)};
+ const finishCapture=async()=>{
+  if(finished)return;finished=true;cleanup();
+  micBtn.textContent="⏳ מנתח ומנקד…";
+  const raw=mergeChunks(chunks);
+  const take=processTake(raw,sr,true);
+  const play='<br><span class="diag">ההקלטה שלך, כפי שנשלחה:</span>'+
+   '<br><audio controls src="'+wavUrl(take.samples)+'"></audio>';
+  const peakDb=take.peak>0?Math.round(20*Math.log10(take.peak)):-99;
+  const diag='<br><span class="diag">אבחון הקלטה: דיבור '+take.speechSec.toFixed(1)+
+   ' שניות · עוצמת שיא '+peakDb+' dB · '+micSettingsText()+'</span>';
+  if(!take.speech){
+   setMicIdle();
+   fb.innerHTML='<span class="bad">המיקרופון לא קלט דיבור ברור, אז לא שלחתי כלום ל־Azure ולא נספר ניסיון. '+
+    (take.peak<0.02?'העוצמה נמוכה מאוד — קרב את הטלפון לפה ובדוק שלא מחובר מיקרופון בלוטוס מרוחק.':
+     'נסה שוב קרוב יותר לטלפון ובסביבה שקטה יותר.')+'</span>'+diag+play;return}
+  let SDK;try{SDK=await loadSdk()}catch(e){setMicIdle();
+   fb.innerHTML='<span class="bad">לא הצלחתי לטעון את מנוע Azure (אין רשת?). ההקלטה עצמה תקינה:</span>'+diag+play;return}
+  const ref=cur()[0].replace(/[？。！?!]/g,"");
+  let sentSec=0,result=null,pr=null;
+  try{
+   result=await assessClip(SDK,cfg,ref,take.samples);sentSec+=take.sentSec;
+   pr=clipScores(SDK,result);
+   if(!pr){ // one automatic retry with the full, untrimmed recording
+    const full=processTake(raw,sr,false);
+    fb.textContent="Azure לא זיהה את הקטע החתוך — מנסה שוב עם ההקלטה המלאה…";
+    result=await assessClip(SDK,cfg,ref,full.samples);sentSec+=full.sentSec;
+    pr=clipScores(SDK,result)}
+  }catch(e){setMicIdle();
+   fb.innerHTML='<span class="bad">שגיאת Azure: '+(e&&e.message?e.message:e)+'. בדוק מפתח ואזור.</span>'+diag+play;return}
+  const uu=azUsage();uu.seconds+=sentSec;
+  localStorage.setItem("azureUsage",JSON.stringify(uu));azRender();
+  setMicIdle();
+  if(!pr){
+   fb.innerHTML='<span class="bad">ההקלטה נקלטה, אבל Azure לא זיהה בה את הפריט. האזן להקלטה למטה: אם שומעים אותך ברור, נסה שוב לאט וקרוב יותר; אם שומעים רעש/רחוק, זו בעיית מיקרופון או סביבה.</span>'+
+    diag+play;return}
+  const fmt=v=>Number.isFinite(v)?Math.round(v):"—";
+  const acc=Math.round(pr.accuracyScore),pron=Math.round(pr.pronunciationScore);
+  const words=(pr.detailResult&&pr.detailResult.Words)||[];
+  const chips=words.filter(w=>w.PronunciationAssessment&&
+   Number.isFinite(w.PronunciationAssessment.AccuracyScore)).map(w=>{
+   const a=Math.round(w.PronunciationAssessment.AccuracyScore);
+   const col=a>=80?"var(--ok)":a>=60?"#facc15":"var(--bad)";
+   return '<span class="chip" style="color:'+col+'">'+w.Word+" "+a+"</span>"}).join("");
+  recordResult(acc>=70);
+  fb.innerHTML='<span class="score '+(pron>=80?"ok":pron>=60?"":"bad")+'">ציון הגייה: '+pron+'</span>'+
+   '<br>דיוק צלילים: '+acc+' · שטף: '+fmt(pr.fluencyScore)+' · שלמות: '+fmt(pr.completenessScore)+
+   (chips?'<br>'+chips:"")+
+   '<br>Azure שמע: '+(result.text||"—")+' · היעד: '+cur()[0]+' ('+cur()[1]+')'+
+   diag+play};
+ stopCapture=()=>{if(finished)return;
+  // Keep a 300 ms tail after a manual finish tap so the final sound
+  // (fricative, -n/-ng) is not clipped by the tap itself.
+  micBtn.textContent="⏳ מסיים…";setTimeout(finishCapture,300)};
+ proc.onaudioprocess=e=>{
+  const input=e.inputBuffer.getChannelData(0);
+  chunks.push(new Float32Array(input));
+  let s=0;for(let i=0;i<input.length;i++)s+=input[i]*input[i];
+  const rms=Math.sqrt(s/input.length);
+  level.style.width=Math.min(100,Math.round(rms*350))+"%";
+  if(!ready){ready=true;
+   setMicListening("⏹ מוכן — דבר עכשיו, ולחץ שוב לסיום");
+   fb.innerHTML='<span class="ok">🎤 המיקרופון פתוח ומקליט — דבר עכשיו. המד מראה את עוצמת הקול.</span>';
+   if(navigator.vibrate)navigator.vibrate(40);
+   noSpeechTimer=setTimeout(()=>{if(!heard)finishCapture()},6000);
+   capTimer=setTimeout(finishCapture,maxRecMs());
+   if(stopRequested)stopCapture()}
+  const thr=Math.max(0.012,noiseEst*3);
+  if(rms>thr){heard=true;lastSpeechAt=Date.now();
+   clearTimeout(trailTimer);
+   trailTimer=setTimeout(()=>{if(heard)finishCapture()},1800)}
+  else if(!heard)noiseEst=noiseEst*0.9+rms*0.1};
+ src.connect(proc);proc.connect(mute);mute.connect(micCtx.destination)}
 function listen(){
  if(activeMic){activeMic.stop();return}
  const cfg=azCfg();
