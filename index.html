@@ -309,14 +309,23 @@ async function listenAzure(cfg){
     "Azure לא זיהה דיבור. חכה להודעת \"מוכן — דבר עכשיו\", דבר קרוב למיקרופון, ולחץ שוב לסיום מיד אחרי.")+'</span>';return}
   try{
    const pr=SDK.PronunciationAssessmentResult.fromResult(result);
+   // Azure can return a RecognizedSpeech result with empty text and no
+   // pronunciation scores (noise / a segment with no speech). That is
+   // "not captured", not a failed attempt: never show NaN, never record it.
+   if(!result.text||!result.text.trim()||
+      !Number.isFinite(pr.accuracyScore)||!Number.isFinite(pr.pronunciationScore)){
+    fb.innerHTML='<span class="bad">Azure לא קלט דיבור הפעם, אז אין ציון. לחץ 🎤, חכה להודעת "מוכן — דבר עכשיו", אמור את הפריט פעם אחת קרוב לטלפון, וחכה שנייה לפני לחיצת הסיום.</span>';return}
+   const fmt=v=>Number.isFinite(v)?Math.round(v):"—";
    const acc=Math.round(pr.accuracyScore),pron=Math.round(pr.pronunciationScore);
    const words=(pr.detailResult&&pr.detailResult.Words)||[];
-   const chips=words.map(w=>{const a=Math.round(w.PronunciationAssessment.AccuracyScore);
+   const chips=words.filter(w=>w.PronunciationAssessment&&
+    Number.isFinite(w.PronunciationAssessment.AccuracyScore)).map(w=>{
+    const a=Math.round(w.PronunciationAssessment.AccuracyScore);
     const col=a>=80?"var(--ok)":a>=60?"#facc15":"var(--bad)";
     return '<span class="chip" style="color:'+col+'">'+w.Word+" "+a+"</span>"}).join("");
    recordResult(acc>=70);
    fb.innerHTML='<span class="score '+(pron>=80?"ok":pron>=60?"":"bad")+'">ציון הגייה: '+pron+'</span>'+
-    '<br>דיוק צלילים: '+acc+' · שטף: '+Math.round(pr.fluencyScore)+' · שלמות: '+Math.round(pr.completenessScore)+
+    '<br>דיוק צלילים: '+acc+' · שטף: '+fmt(pr.fluencyScore)+' · שלמות: '+fmt(pr.completenessScore)+
     (chips?'<br>'+chips:"")+
     '<br>Azure שמע: '+(result.text||"—")+' · היעד: '+cur()[0]+' ('+cur()[1]+')'+
     '<br>זמן שנשלח: '+secs.toFixed(1)+' שניות';
@@ -346,8 +355,13 @@ async function listenAzure(cfg){
   if(stopRequested)stopAndFinish()};
  rec.sessionStarted=()=>micReady();
  rec.speechStartDetected=()=>{micReady();markSpeech()};
- rec.recognizing=()=>{micReady();markSpeech()};
+ rec.recognizing=(s,e)=>{micReady();
+  if(e.result&&e.result.text&&e.result.text.trim())markSpeech()};
  rec.recognized=(s,e)=>{if(e.result&&e.result.reason===SDK.ResultReason.RecognizedSpeech){
+   // Ignore empty segments: Azure emits them for noise/silence, and
+   // finishing on one discards the real speech that follows (NaN scores).
+   if(!e.result.text||!e.result.text.trim()){
+    if(stopSent)finish(pendingReason);return}
    lastResult=e.result;if(stopSent||pendingReason!==null)finish(pendingReason);else finish()}};
  rec.canceled=(s,e)=>{if(!finished){
    if(lastResult){finish(pendingReason);return}
